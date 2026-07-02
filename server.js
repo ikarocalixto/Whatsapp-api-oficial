@@ -1233,7 +1233,7 @@ async function handleIncomingMessageWithAssistant(message) {
         || (await getClientIdForPhone(message.from))
         || "manual";
       await saveConversationMessage(cid, message.from, "user", buildIncomingMessageBody(message), null);
-      void backfillLeadName(cid, message.from);
+      void backfillLeadName(cid, message.from, message.profileName || null);
     } catch (e) {
       addLog("conversation_save_error", "Falha ao salvar mensagem recebida.", { from: message.from, error: e.message });
     }
@@ -1986,7 +1986,9 @@ async function upsertPhoneTenantMapName(phone, clientId, name) {
 
 // ── Best-effort: preenche o nome do lead no mapa quando ainda não tem ──────
 // Roda mesmo com a conversa em atendimento humano (a IA não passa por aqui nesse caso).
-async function backfillLeadName(clientId, phone) {
+// Prioriza o nome do CRM (WordPress); se o cliente nunca virou lead lá (mensagem "fria"),
+// usa o nome de perfil que o proprio WhatsApp manda em toda mensagem (contacts[].profile.name).
+async function backfillLeadName(clientId, phone, profileName = null) {
   if (!clientId || clientId === "manual") return;
   try {
     const pool = await getDbPool();
@@ -1994,12 +1996,17 @@ async function backfillLeadName(clientId, phone) {
     const mapTable = getTableName("phone_tenant_map");
     const [existing] = await pool.execute(`SELECT lead_name FROM \`${mapTable}\` WHERE phone = ?`, [phone]);
     if (existing.length && existing[0].lead_name) return;
+
     const tenant = await getTenantById(clientId);
-    if (!tenant) return;
-    let ctx = await fetchLeadContextFromWP(tenant, phone).catch(() => null);
-    if (!ctx?.found) ctx = await fetchLeadContextFromCache(clientId, phone).catch(() => null);
-    if (ctx?.found && ctx.name) {
-      await upsertPhoneTenantMapName(phone, clientId, ctx.name);
+    let name = null;
+    if (tenant) {
+      let ctx = await fetchLeadContextFromWP(tenant, phone).catch(() => null);
+      if (!ctx?.found) ctx = await fetchLeadContextFromCache(clientId, phone).catch(() => null);
+      if (ctx?.found && ctx.name) name = ctx.name;
+    }
+    if (!name && profileName) name = profileName;
+    if (name) {
+      await upsertPhoneTenantMapName(phone, clientId, name);
     }
   } catch (_) { /* best-effort, nunca deve quebrar o fluxo de mensagens */ }
 }
@@ -4149,6 +4156,38 @@ router.get("/api/attendance/media/:mediaId", async (req, res) => {
 });
 
 // Enviar modelo (template) aprovado — usado para reabrir conversa após a janela de 24h
+// Preenche retroativamente o nome (via CRM do WordPress) de conversas já existentes
+// que ainda não têm lead_name em phone_tenant_map. Uso único/manual via curl.
+router.post("/api/attendance/backfill-names", async (req, res) => {
+  try {
+    const pool = await getDbPool();
+    if (!pool) return res.status(503).json({ success: false, error: "DB indisponível" });
+    const clientId = req.body?.clientId || req.query.clientId || null;
+
+    const params = [];
+    let sql = `
+      SELECT DISTINCT c.client_id, c.phone
+      FROM \`${getTableName("conversations")}\` c
+      LEFT JOIN \`${getTableName("phone_tenant_map")}\` m ON m.phone = c.phone
+      WHERE (m.lead_name IS NULL OR m.lead_name = '') AND c.client_id IS NOT NULL AND c.client_id <> 'manual'`;
+    if (clientId) { sql += " AND c.client_id = ?"; params.push(clientId); }
+    sql += " LIMIT 500";
+
+    const [rows] = await pool.execute(sql, params);
+    let updated = 0;
+    for (const row of rows) {
+      await backfillLeadName(row.client_id, row.phone);
+      const [after] = await pool.execute(
+        `SELECT lead_name FROM \`${getTableName("phone_tenant_map")}\` WHERE phone = ?`, [row.phone]
+      );
+      if (after[0]?.lead_name) updated++;
+    }
+    res.json({ success: true, checked: rows.length, updated });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 router.post("/api/attendance/send-template", async (req, res) => {
   try {
     validateConfig();
