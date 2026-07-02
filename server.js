@@ -2694,6 +2694,13 @@ function detectIntent(message) {
   const m   = (message || "").toLowerCase().trim();
   const raw = m.replace(/[?!.,;:]/g, "").trim();
 
+  // ── 0. Fechamento de venda — checado ANTES de rastreio/produto pra não ────
+  // confundir "bora fechar o pedido" com consulta de rastreio, nem "vamos
+  // fechar" com busca de produto (regra 10 trataria como nome de produto).
+  if (/\b(fech(ar|a|ou|amos)|finaliz(ar|a|amos)|conclu(ir|o|ímos)|confirma(r)?\s+(o\s+)?pedido|bater\s+o\s+martelo|vamos\s+(nessa|fechar)|manda(r)?\s+(o\s+)?link\s+(de\s+)?(pagamento|do\s+pedido)|quero\s+pagar\s+agora)\b/i.test(m)) {
+    return "confirm_selection";
+  }
+
   // ── 1. Rastreio de pedido ─────────────────────────────────────────
   if (/\b(pedido|rastreio|rastreamento|entrega|chegou|cad[eê]|onde\s+(est[aá]|t[áa])\s+(meu|o)|meu\s+pedido|acompanhar|prazo\s+de\s+entrega|foi\s+enviado|saiu\s+pra\s+entrega|postaram)\b/i.test(m)) {
     return "order_inquiry";
@@ -2753,7 +2760,8 @@ function detectIntent(message) {
     "as","os","por","para","com","sem","mas","se","já","né","ué","hm","ah","ih","ih",
     "oba","wow","uau","nossa","legal","show","blz","beleza","isso","esse","essa",
     "esses","essas","este","esta","estes","estas","aquele","aquela","muito","pouco",
-    "tô","tá","ta","né","hein","heim","cara","mano","gente","pessoal","amiga","amigo"
+    "tô","tá","ta","né","hein","heim","cara","mano","gente","pessoal","amiga","amigo",
+    "bora","fechar","fecha","fechou","finalizar","finaliza","confirma","confirmar","vamos","nessa"
   ]);
   if (words.length >= 2 && words.length <= 4) {
     const allProductWords = words.every(w => !CONVERSATIONAL.has(w.toLowerCase()) && w.length >= 2);
