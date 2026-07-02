@@ -1341,13 +1341,26 @@ async function handleIncomingMessageWithAssistant(message) {
             const name  = leadContext?.name || "";
             await saveConversationMessage(tenant.client_id, message.from, "user", `[quantidade: ${qty}x ${product.name}]`, agent.id);
             if (convState.verified_email) {
-              const orderData = await createOrder(tenant, phone, convState.verified_email, name, [{ product_id: product.id, quantity: qty }]).catch(() => null);
-              if (orderData?.success) {
-                const reply = `✅ Pedido criado!\n\n📦 ${product.name} x${qty}\n💰 Total: ${orderData.total}\n\n💳 Pague aqui:\n${orderData.payment_url}`;
+              const result = await resolveShippingAndCreateOrder(tenant, message.from, phone, convState.verified_email, name, product, qty, convState);
+
+              if (result.order_created) {
+                const oc = result.order_created;
+                const shippingLine = result.shipping_quote
+                  ? `\n🚚 Frete: ${result.shipping_quote.label} — ${result.shipping_quote.cost_formatted}`
+                  : (result.shipping_unavailable ? `\n🚚 Frete: será confirmado à parte (não consegui calcular automaticamente)` : "");
+                const reply = `✅ Pedido criado!\n\n📦 ${product.name} x${qty}${shippingLine}\n💰 Total: ${oc.total}\n\n💳 Pague aqui:\n${oc.payment_url}`;
                 await sendTextMessagesInSequence(message.from, [reply]);
                 await saveConversationMessage(tenant.client_id, message.from, "assistant", reply, agent.id);
                 return;
               }
+
+              if (result.needs_address) {
+                const askCep = `📋 *RESUMO DO SEU PEDIDO*\n• ${product.name} x${qty}\n\n📍 Pra calcular o frete certinho, me manda seu *CEP*? Se não souber, pode me passar o endereço completo (rua, número, complemento, bairro, cidade e UF).`;
+                await sendTextMessagesInSequence(message.from, [askCep]);
+                await saveConversationMessage(tenant.client_id, message.from, "assistant", askCep, agent.id);
+                return;
+              }
+              // result.order_failed → cai pro bloco de baixo (comportamento já existente, inalterado)
             }
             // Pede email
             await setConvState(message.from, tenant.client_id, {
@@ -1369,7 +1382,7 @@ async function handleIncomingMessageWithAssistant(message) {
         sendTextMessagesInSequence(message.from, ["🔍 Deixa eu verificar aqui para você..."]).catch(() => {});
         await new Promise((r) => setTimeout(r, 400));
       }
-      const tools = await executeTools(intent, userText, tenant, leadContext, convState);
+      const tools = await executeTools(intent, userText, tenant, leadContext, convState, message.from);
       addLog("assistant_tools", "Intenção detectada e ferramentas executadas.", {
         from: message.from, intent,
         productsFound: tools.products?.length || 0,
@@ -1387,26 +1400,29 @@ async function handleIncomingMessageWithAssistant(message) {
         if (emailMatch) {
           const verif = await verifyCustomer(tenant, message.from, emailMatch[0]).catch(() => null);
           if (verif?.verified) {
-            await setConvState(message.from, tenant.client_id, {
+            const patch = {
               verified_email: emailMatch[0],
               verified_customer_id: verif.customer_id || null,
               verified_at: new Date().toISOString().slice(0, 19).replace("T", " "),
               awaiting: null,
-            });
+            };
+            // Se o cadastro já tem endereço completo, aproveita e pula a pergunta de CEP
+            if (verif.address && verif.address.postcode) {
+              patch.context = { ...(convState.context || {}), shipping_address: { ...verif.address, source: "customer_registry" } };
+            }
+            await setConvState(message.from, tenant.client_id, patch);
+
+            // convState "efetivo" pra esta execução (o patch acima ainda não foi relido do banco)
+            const effectiveConvState = { ...convState, context: patch.context || convState.context || {} };
 
             if (convState.awaiting === "email_for_order" && convState.context?.pending_order) {
-              // Cria o pedido pendente agora que o e-mail foi verificado
+              // Cria o pedido pendente agora que o e-mail foi verificado (já resolvendo frete se possível)
               const po = convState.context.pending_order;
-              const orderData = await createOrder(
-                tenant, message.from, emailMatch[0],
-                leadContext?.name || "",
-                [{ product_id: po.product_id, quantity: po.quantity }]
-              ).catch(() => null);
-              if (orderData?.success) {
-                tools.order_created = orderData;
-              } else {
-                tools.order_failed = true;
-              }
+              const product = { id: po.product_id, name: po.product_name, price_formatted: po.price };
+              const result = await resolveShippingAndCreateOrder(
+                tenant, message.from, message.from, emailMatch[0], leadContext?.name || "", product, po.quantity, effectiveConvState
+              );
+              Object.assign(tools, result); // order_created | needs_address | order_failed (+ shipping_quote / shipping_unavailable)
             } else {
               // Era rastreio — busca pedidos
               const orderData = await getOrderTracking(tenant, message.from, emailMatch[0]).catch(() => null);
@@ -1420,6 +1436,68 @@ async function handleIncomingMessageWithAssistant(message) {
             tools.needs_email_for_order = false;
             tools.email_not_found = true;
           }
+        }
+      }
+      // ── Coleta de CEP/endereço para calcular frete ─────────────────────────
+      if (convState.awaiting === "cep_or_address") {
+        const cepMatch = userText.match(/(\d{5})-?(\d{3})/);
+        if (cepMatch) {
+          const cep = cepMatch[1] + cepMatch[2];
+          const viaCep = await lookupCep(cep).catch(() => null);
+          if (viaCep && viaCep.address_1) {
+            await setConvState(message.from, tenant.client_id, {
+              awaiting: "address_number_complement",
+              context: { ...(convState.context || {}), cep_lookup_pending: viaCep },
+            });
+            tools.needs_address_number = true;
+            tools.resolved_cep_address = viaCep;
+          } else {
+            tools.cep_not_found = true;
+          }
+        } else {
+          const manual = parseManualAddress(userText);
+          if (manual && manual.address_1) {
+            await setConvState(message.from, tenant.client_id, {
+              awaiting: null,
+              context: { ...(convState.context || {}), shipping_address: manual },
+            });
+            if (convState.context?.pending_order) {
+              const po = convState.context.pending_order;
+              const product = { id: po.product_id, name: po.product_name, price_formatted: po.price };
+              const result = await resolveShippingAndCreateOrder(
+                tenant, message.from, message.from, convState.verified_email, leadContext?.name || "", product, po.quantity,
+                { ...convState, context: { ...(convState.context || {}), shipping_address: manual } }
+              );
+              Object.assign(tools, result);
+            }
+          } else {
+            tools.address_parse_failed = true;
+          }
+        }
+      } else if (convState.awaiting === "address_number_complement" && convState.context?.cep_lookup_pending) {
+        const numMatch = userText.match(/\d+/);
+        const number = numMatch ? numMatch[0] : "S/N";
+        const complement = userText.replace(numMatch ? numMatch[0] : "", "").trim();
+        const base = convState.context.cep_lookup_pending;
+        const fullAddress = {
+          ...base,
+          address_1: `${base.address_1}, ${number}`,
+          number,
+          complement: complement || null,
+          source: "viacep",
+        };
+        await setConvState(message.from, tenant.client_id, {
+          awaiting: null,
+          context: { ...(convState.context || {}), shipping_address: fullAddress, cep_lookup_pending: null },
+        });
+        if (convState.context?.pending_order) {
+          const po = convState.context.pending_order;
+          const product = { id: po.product_id, name: po.product_name, price_formatted: po.price };
+          const result = await resolveShippingAndCreateOrder(
+            tenant, message.from, message.from, convState.verified_email, leadContext?.name || "", product, po.quantity,
+            { ...convState, context: { ...(convState.context || {}), shipping_address: fullAddress } }
+          );
+          Object.assign(tools, result);
         }
       }
       // Ticks azuis + "digitando..." em uma única requisição (formato obrigatório da API)
@@ -2244,6 +2322,27 @@ function buildPersonalizedPrompt(agent, lead, knowledgeItems, tools = {}, tenant
     prompt += `Diga exatamente isso:\n"📋 *RESUMO DO SEU PEDIDO*\n• ${p.name} x${qty}\n• Total: *R$ ${total}*\n\n✉️ *INFORME SEU E-MAIL CADASTRADO* para confirmar e receber o link de pagamento:"\nNão adicione mais texto. Aguarde o e-mail.\n`;
   }
 
+  if (tools.needs_address && tools.purchase_product) {
+    const p = tools.purchase_product;
+    const qty = tools.purchase_qty || 1;
+    prompt += `\n[PEDIDO — FALTA ENDEREÇO]\nProduto: ${p.name} x${qty}\n`;
+    prompt += `Diga exatamente isso:\n"📋 Show! Só preciso do seu endereço pra calcular o frete certinho.\n📍 Pode me mandar seu *CEP*? Se não souber, me manda o endereço completo (rua, número, complemento, bairro, cidade e UF)."\nNão adicione mais texto. Aguarde a resposta.\n`;
+  }
+
+  if (tools.needs_address_number && tools.resolved_cep_address) {
+    const a = tools.resolved_cep_address;
+    prompt += `\n[ENDEREÇO — FALTA NÚMERO]\nEndereço encontrado pelo CEP: ${a.address_1}, ${a.neighborhood} — ${a.city}/${a.state}\n`;
+    prompt += `Diga exatamente isso:\n"📍 Endereço encontrado: ${a.address_1}, ${a.neighborhood} — ${a.city}/${a.state}.\nMe confirma o *número* da casa e o *complemento* (se tiver)?"\nNão adicione mais texto. Aguarde a resposta.\n`;
+  }
+
+  if (tools.cep_not_found) {
+    prompt += `\n[CEP NÃO ENCONTRADO]\nDiga exatamente isso:\n"❌ Não encontrei esse CEP. Pode me mandar o endereço completo? (rua, número, complemento, bairro, cidade e UF)"\nNão adicione mais texto.\n`;
+  }
+
+  if (tools.address_parse_failed) {
+    prompt += `\n[ENDEREÇO NÃO ENTENDIDO]\nDiga exatamente isso:\n"Não consegui entender o endereço 😅 Pode mandar separado por vírgula, assim: Rua, número, complemento, bairro, cidade, UF?"\nNão adicione mais texto.\n`;
+  }
+
   if (tools.order_failed) {
     prompt += "\n[AVISO] Não foi possível criar o pedido automaticamente. Oriente o cliente a acessar o site para finalizar a compra ou ofereça transferir para atendimento humano.\n";
   }
@@ -2253,7 +2352,14 @@ function buildPersonalizedPrompt(agent, lead, knowledgeItems, tools = {}, tenant
   }
 
   if (tools.order_created) {
-    prompt += `\n[PEDIDO CRIADO] Pedido #${tools.order_created.order_number} criado com sucesso!\nTotal: ${tools.order_created.total}\nItens: ${(tools.order_created.items || []).join(", ")}\n💳 Link de pagamento: ${tools.order_created.payment_url}\nDiga ao cliente que o pedido foi criado e envie o link para ele pagar.\n`;
+    const oc = tools.order_created;
+    prompt += `\n[PEDIDO CRIADO] Pedido #${oc.order_number} criado com sucesso!\nTotal: ${oc.total}\n`;
+    if (tools.shipping_quote) {
+      prompt += `Frete: ${tools.shipping_quote.label} — ${tools.shipping_quote.cost_formatted}\n`;
+    } else if (tools.shipping_unavailable) {
+      prompt += `Frete: não foi possível calcular automaticamente — informe isso ao cliente com naturalidade e ofereça confirmar o frete à parte, ou transferir para atendimento humano se ele preferir confirmar antes de pagar.\n`;
+    }
+    prompt += `Itens: ${(oc.items || []).join(", ")}\n💳 Link de pagamento: ${oc.payment_url}\nDiga ao cliente que o pedido foi criado, informe o frete (se houver) e envie o link para ele pagar.\n`;
   }
 
   // ── Instrução de contexto de conversa ──
@@ -2724,8 +2830,90 @@ async function verifyCustomer(tenant, phone, email) {
   return wpToolCall(tenant, "/customer-verify", "POST", { phone, email });
 }
 
-async function createOrder(tenant, phone, email, name, items) {
-  return wpToolCall(tenant, "/create-order", "POST", { phone, email, name, items });
+async function createOrder(tenant, phone, email, name, items, address = null, shipping = null) {
+  return wpToolCall(tenant, "/create-order", "POST", { phone, email, name, items, address, shipping });
+}
+
+// ── CEP → endereço (ViaCEP, consulta pública direta, sem passar pelo WordPress) ──
+async function lookupCep(cep) {
+  const clean = String(cep || "").replace(/\D/g, "");
+  if (clean.length !== 8) return null;
+  try {
+    const { data } = await axios.get(`https://viacep.com.br/ws/${clean}/json/`, { timeout: 8000 });
+    if (!data || data.erro) return null;
+    return {
+      postcode: clean,
+      address_1: data.logradouro || "",
+      neighborhood: data.bairro || "",
+      city: data.localidade || "",
+      state: data.uf || "",
+      country: "BR",
+    };
+  } catch (_) { return null; }
+}
+
+// ── Cotação de frete — wrapper de /shipping-quote (usa shipping zones da loja) ──
+async function getShippingQuote(tenant, address, items) {
+  return wpToolCall(tenant, "/shipping-quote", "POST", {
+    items: items.map((i) => ({ product_id: i.product_id, quantity: i.quantity })),
+    destination: {
+      postcode: address?.postcode || "",
+      state: address?.state || "",
+      city: address?.city || "",
+      country: address?.country || "BR",
+    },
+  });
+}
+
+// ── Resolve frete (se possível) e cria o pedido; senão inicia coleta de endereço ──
+// product: {id, name, price_formatted?}  |  qty: number
+// waPhone: sempre message.from — é a MESMA chave usada por getConvState/setConvState em todo o
+// resto do handler. billingPhone pode ser leadContext?.phone (usado só como metadado no pedido
+// WooCommerce) e não deve ser usado pra gravar estado, senão a leitura seguinte (sempre por
+// message.from) não encontra o awaiting/context gravado aqui.
+async function resolveShippingAndCreateOrder(tenant, waPhone, billingPhone, email, name, product, qty, convState) {
+  const items = [{ product_id: product.id, quantity: qty }];
+  const address = convState.context?.shipping_address || null;
+
+  if (!address || !address.postcode) {
+    // Ainda não temos CEP resolvido — inicia a coleta de endereço
+    await setConvState(waPhone, tenant.client_id, {
+      awaiting: "cep_or_address",
+      context: {
+        ...(convState.context || {}),
+        pending_order: { product_id: product.id, product_name: product.name, price: product.price_formatted || null, quantity: qty },
+      },
+    }).catch(() => {});
+    return { needs_address: true, purchase_product: product, purchase_qty: qty };
+  }
+
+  const quote = await getShippingQuote(tenant, address, items).catch(() => null);
+
+  if (quote?.success && quote.cheapest) {
+    const orderData = await createOrder(tenant, billingPhone, email, name, items, address, {
+      method_id: quote.cheapest.method_id,
+      label: quote.cheapest.label,
+      cost: quote.cheapest.cost,
+    }).catch(() => null);
+
+    if (orderData?.success) {
+      await setConvState(waPhone, tenant.client_id, {
+        awaiting: null,
+        context: { ...(convState.context || {}), pending_order: null, shipping_selected: quote.cheapest },
+      }).catch(() => {});
+      return { order_created: orderData, shipping_quote: quote.cheapest };
+    }
+    return { order_failed: true };
+  }
+
+  // ── FALLBACK GRACIOSO ── frete não configurado / /shipping-quote falhou ou vazio:
+  // cria o pedido do jeito de hoje (sem frete), só avisa que o frete não pôde ser calculado.
+  const orderData = await createOrder(tenant, billingPhone, email, name, items).catch(() => null);
+  if (orderData?.success) {
+    await setConvState(waPhone, tenant.client_id, { awaiting: null, context: { ...(convState.context || {}), pending_order: null } }).catch(() => {});
+    return { order_created: orderData, shipping_unavailable: true };
+  }
+  return { order_failed: true };
 }
 
 // ── Extrai possíveis nomes de produtos da mensagem (heurística simples) ──
@@ -2754,8 +2942,40 @@ function extractQuantity(message) {
   return Math.min(Math.max(qty, 1), 99);
 }
 
+// ── Extrai endereço manual em texto livre (heurística: campos separados por vírgula) ──
+const BR_STATES = ["AC","AL","AP","AM","BA","CE","DF","ES","GO","MA","MT","MS","MG","PA","PB","PR","PE","PI","RJ","RN","RS","RO","RR","SC","SP","SE","TO"];
+
+function parseManualAddress(text) {
+  const parts = String(text || "").split(",").map((s) => s.trim()).filter(Boolean);
+  if (!parts.length) return null;
+
+  let state = null, stateIdx = -1;
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const tok = parts[i].toUpperCase().replace(/[^A-Z]/g, "");
+    if (BR_STATES.includes(tok)) { state = tok; stateIdx = i; break; }
+  }
+  const city = stateIdx > 0 ? parts[stateIdx - 1] : (parts[parts.length - 2] || null);
+  const remaining = parts.filter((p, i) => i !== stateIdx && p !== city);
+
+  if (!state && !city) return null; // não deu pra identificar nada útil
+  return {
+    address_1: remaining[0] || parts[0] || "",
+    number: (remaining[1] || "").match(/\d+/)?.[0] || null,
+    complement: remaining[2] || null,
+    neighborhood: remaining[3] || null,
+    city: city || "",
+    state: state || "",
+    country: "BR",
+    postcode: null,
+    source: "manual",
+  };
+}
+
 // ── Executa ferramentas baseado na intenção ────────────────────────────
-async function executeTools(intent, message, tenant, leadContext, convState) {
+// waPhone: telefone do WhatsApp (message.from) — usado só para gravar convState com a
+// chave correta (a mesma usada por getConvState); "message" aqui é o texto da mensagem, não
+// o objeto do webhook, por isso não dá pra tirar o telefone dele.
+async function executeTools(intent, message, tenant, leadContext, convState, waPhone) {
   const results = { intent };
 
   // ── Consulta de produto ──────────────────────────────────────────
@@ -2815,11 +3035,8 @@ async function executeTools(intent, message, tenant, leadContext, convState) {
 
     // Email SEMPRE obrigatório — usa apenas o verificado nesta sessão
     if (convState.verified_email) {
-      const orderData = await createOrder(tenant, phone, convState.verified_email, name, [
-        { product_id: product.id, quantity: qty },
-      ]).catch(() => null);
-      if (orderData?.success) results.order_created = orderData;
-      else results.order_failed = true;
+      const result = await resolveShippingAndCreateOrder(tenant, waPhone || phone, phone, convState.verified_email, name, product, qty, convState);
+      Object.assign(results, result); // order_created | needs_address | order_failed (+ shipping_quote / shipping_unavailable)
     } else {
       // Pede confirmação de email (mesmo que já tenhamos o email do lead)
       results.needs_email_for_order = true;
