@@ -2481,6 +2481,7 @@ async function setConversationPhoto(phone, photoUrl, byId, byName) {
 }
 
 async function getRecentConversations(clientId = null, limit = 50, options = {}) {
+  if (!clientId) return [];
   const pool = await getDbPool();
   if (!pool) return [];
   const { attendantId = null, isManager = false } = options;
