@@ -207,6 +207,7 @@ async function getDbPool() {
       connectionLimit: 10,
       queueLimit: 0,
       charset: "utf8mb4",
+      timezone: "Z",
     });
   }
 
@@ -1167,6 +1168,11 @@ function buildIncomingMessageBody(message) {
   return getIncomingMessageText(message) || "[mensagem]";
 }
 
+// ── Marcador de mídia enviada pela IA/atendente (mesmo formato lido pelo shortcode) ──
+function buildOutgoingMediaMarker(mediaType, url, caption = "", filename = "") {
+  return JSON.stringify({ kind: "media", mediaType, url, caption: caption || "", filename: filename || "" });
+}
+
 async function requestWordPressAssistantReply(message) {
   if (!wordpressAssistantUrl || !wordpressAssistantToken) {
     return null;
@@ -1227,6 +1233,7 @@ async function handleIncomingMessageWithAssistant(message) {
         || (await getClientIdForPhone(message.from))
         || "manual";
       await saveConversationMessage(cid, message.from, "user", buildIncomingMessageBody(message), null);
+      void backfillLeadName(cid, message.from);
     } catch (e) {
       addLog("conversation_save_error", "Falha ao salvar mensagem recebida.", { from: message.from, error: e.message });
     }
@@ -1290,7 +1297,10 @@ async function handleIncomingMessageWithAssistant(message) {
             const isSupported = p.image && /\.(jpe?g|jpg|png|webp)(\?.*)?$/i.test(p.image);
             if (isSupported) {
               const caption = `*${p.name}*\n💰 ${p.price_formatted}${p.on_sale && p.discount_percent ? ` (${p.discount_percent} off)` : ""}\n✅ ${p.stock_quantity || "em estoque"} unidades`;
-              await sendWhatsAppRequest({ messaging_product: "whatsapp", to: message.from, type: "image", image: { link: p.image, caption: caption.slice(0, 1024) } }).catch(() => {});
+              const sentImg = await sendWhatsAppRequest({ messaging_product: "whatsapp", to: message.from, type: "image", image: { link: p.image, caption: caption.slice(0, 1024) } }).catch(() => null);
+              if (sentImg) {
+                await saveConversationMessage(tenant.client_id, message.from, "assistant", buildOutgoingMediaMarker("image", p.image, caption.slice(0, 1024)), agent.id).catch(() => {});
+              }
             }
             // Botões de quantidade
             await new Promise((r) => setTimeout(r, 600));
@@ -1448,10 +1458,13 @@ async function handleIncomingMessageWithAssistant(message) {
           const p = prods[0];
           if (isSupportedImg(p.image)) {
             const caption = `${p.name}\n💰 ${p.price_formatted}${p.on_sale && p.discount_percent ? ` (${p.discount_percent} off)` : ""}`;
-            await sendWhatsAppRequest({
+            const sentImg = await sendWhatsAppRequest({
               messaging_product: "whatsapp", to: message.from, type: "image",
               image: { link: p.image, caption: caption.slice(0, 1024) },
-            }).catch((e) => addLog("image_error", "Falha ao enviar foto.", { url: p.image, error: e.response?.data || e.message }));
+            }).catch((e) => { addLog("image_error", "Falha ao enviar foto.", { url: p.image, error: e.response?.data || e.message }); return null; });
+            if (sentImg) {
+              await saveConversationMessage(tenant.client_id, message.from, "assistant", buildOutgoingMediaMarker("image", p.image, caption.slice(0, 1024)), agent.id).catch(() => {});
+            }
           }
 
         } else if (prods.length <= 3) {
@@ -1467,7 +1480,7 @@ async function handleIncomingMessageWithAssistant(message) {
 
           if (firstImg?.image) {
             // Botão interativo com header de imagem
-            await sendWhatsAppRequest({
+            const sentInteractive = await sendWhatsAppRequest({
               messaging_product: "whatsapp", to: message.from, type: "interactive",
               interactive: {
                 type: "button",
@@ -1479,13 +1492,20 @@ async function handleIncomingMessageWithAssistant(message) {
               // Fallback: envia fotos individuais + botões separados
               for (const p of prods) {
                 if (isSupportedImg(p.image)) {
-                  await sendWhatsAppRequest({ messaging_product: "whatsapp", to: message.from, type: "image",
-                    image: { link: p.image, caption: `${p.name} — ${p.price_formatted}` } }).catch(() => {});
+                  const sentFallbackImg = await sendWhatsAppRequest({ messaging_product: "whatsapp", to: message.from, type: "image",
+                    image: { link: p.image, caption: `${p.name} — ${p.price_formatted}` } }).catch(() => null);
+                  if (sentFallbackImg) {
+                    await saveConversationMessage(tenant.client_id, message.from, "assistant", buildOutgoingMediaMarker("image", p.image, `${p.name} — ${p.price_formatted}`), agent.id).catch(() => {});
+                  }
                   await new Promise(r => setTimeout(r, 400));
                 }
               }
               sendProductSelectionMessage(message.from, prods, "Qual você prefere? 👆").catch(() => {});
+              return null;
             });
+            if (sentInteractive) {
+              await saveConversationMessage(tenant.client_id, message.from, "assistant", buildOutgoingMediaMarker("image", firstImg.image, truncate(bodyText, 1024)), agent.id).catch(() => {});
+            }
           } else {
             sendProductSelectionMessage(message.from, prods, "Qual você prefere? 👆").catch(() => {});
           }
@@ -1494,10 +1514,14 @@ async function handleIncomingMessageWithAssistant(message) {
           // ── 4+ produtos: galeria de fotos (até 5) + lista de seleção ──
           const withImg = prods.filter(p => isSupportedImg(p.image)).slice(0, 5);
           for (const p of withImg) {
-            await sendWhatsAppRequest({
+            const caption = `${truncate(p.name, 60)}\n💰 ${p.price_formatted}${p.on_sale ? ` (${p.discount_percent} off)` : ""}`;
+            const sentGalleryImg = await sendWhatsAppRequest({
               messaging_product: "whatsapp", to: message.from, type: "image",
-              image: { link: p.image, caption: `${truncate(p.name, 60)}\n💰 ${p.price_formatted}${p.on_sale ? ` (${p.discount_percent} off)` : ""}` },
-            }).catch(() => {});
+              image: { link: p.image, caption },
+            }).catch(() => null);
+            if (sentGalleryImg) {
+              await saveConversationMessage(tenant.client_id, message.from, "assistant", buildOutgoingMediaMarker("image", p.image, caption), agent.id).catch(() => {});
+            }
             await new Promise(r => setTimeout(r, 350));
           }
           await new Promise(r => setTimeout(r, 400));
@@ -1940,16 +1964,44 @@ async function resolveTenantForPhone(phone) {
     try {
       const ctx = await fetchLeadContextFromWP(tenant, phone);
       if (ctx && ctx.found) {
-        await pool.execute(
-          `INSERT INTO \`${mapTable}\` (phone, client_id, lead_name) VALUES (?, ?, ?)
-           ON DUPLICATE KEY UPDATE client_id=VALUES(client_id), lead_name=VALUES(lead_name)`,
-          [phone, tenant.client_id, ctx.name || null]
-        );
+        await upsertPhoneTenantMapName(phone, tenant.client_id, ctx.name || null);
         return tenant;
       }
     } catch (_) { /* continua para o próximo tenant */ }
   }
   return null;
+}
+
+// ── Grava/atualiza phone → client_id/nome no mapa (usado pelo painel de atendimento) ──
+async function upsertPhoneTenantMapName(phone, clientId, name) {
+  const pool = await getDbPool();
+  if (!pool) return;
+  const mapTable = getTableName("phone_tenant_map");
+  await pool.execute(
+    `INSERT INTO \`${mapTable}\` (phone, client_id, lead_name) VALUES (?, ?, ?)
+     ON DUPLICATE KEY UPDATE client_id=VALUES(client_id), lead_name=VALUES(lead_name)`,
+    [phone, clientId, name || null]
+  );
+}
+
+// ── Best-effort: preenche o nome do lead no mapa quando ainda não tem ──────
+// Roda mesmo com a conversa em atendimento humano (a IA não passa por aqui nesse caso).
+async function backfillLeadName(clientId, phone) {
+  if (!clientId || clientId === "manual") return;
+  try {
+    const pool = await getDbPool();
+    if (!pool) return;
+    const mapTable = getTableName("phone_tenant_map");
+    const [existing] = await pool.execute(`SELECT lead_name FROM \`${mapTable}\` WHERE phone = ?`, [phone]);
+    if (existing.length && existing[0].lead_name) return;
+    const tenant = await getTenantById(clientId);
+    if (!tenant) return;
+    let ctx = await fetchLeadContextFromWP(tenant, phone).catch(() => null);
+    if (!ctx?.found) ctx = await fetchLeadContextFromCache(clientId, phone).catch(() => null);
+    if (ctx?.found && ctx.name) {
+      await upsertPhoneTenantMapName(phone, clientId, ctx.name);
+    }
+  } catch (_) { /* best-effort, nunca deve quebrar o fluxo de mensagens */ }
 }
 
 // ── IA: Resolução de agente ────────────────────────────────────────────
@@ -2251,7 +2303,7 @@ async function callGeminiDirect(apiKey, systemPrompt, history, userMessage, audi
   contents.push({ role: "user", parts: userParts });
   const geminiBody = {
     contents,
-    generationConfig: { temperature: 0.4, maxOutputTokens: 1024 },
+    generationConfig: { temperature: 0.4, maxOutputTokens: 2048 },
   };
   if (systemPrompt) {
     geminiBody.systemInstruction = { parts: [{ text: systemPrompt }] };
@@ -2261,7 +2313,11 @@ async function callGeminiDirect(apiKey, systemPrompt, history, userMessage, audi
     geminiBody,
     { timeout: 30000 }
   );
-  return response.data?.candidates?.[0]?.content?.parts?.[0]?.text || null;
+  const candidate = response.data?.candidates?.[0];
+  if (candidate?.finishReason === "MAX_TOKENS") {
+    addLog("assistant_truncated", "Resposta da IA cortada por limite de tokens (maxOutputTokens).", { userMessage });
+  }
+  return candidate?.content?.parts?.[0]?.text || null;
 }
 
 // ── Atendimento humano ────────────────────────────────────────────────
@@ -4074,10 +4130,14 @@ router.post("/api/attendance/send-media", async (req, res) => {
 // Servir mídia recebida do WhatsApp (proxy do Meta Graph API)
 router.get("/api/attendance/media/:mediaId", async (req, res) => {
   try {
-    validateConfig();
     const { mediaId } = req.params;
     if (!mediaId) return res.status(400).json({ success: false, error: "mediaId obrigatório" });
-    const { mimeType, base64 } = await downloadWhatsAppMedia(mediaId);
+    const tenantId = req.query.tenantId || req.query.clientId || null;
+    const tenant = tenantId ? await getTenantById(tenantId) : null;
+    const { mimeType, base64 } = await waContext.run(waCredentialsForTenant(tenant), () => {
+      validateConfig();
+      return downloadWhatsAppMedia(mediaId);
+    });
     const buffer = Buffer.from(base64, "base64");
     res.set("Content-Type", mimeType || "application/octet-stream");
     res.set("Cache-Control", "private, max-age=3600");
