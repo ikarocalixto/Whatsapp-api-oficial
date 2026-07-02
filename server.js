@@ -62,6 +62,8 @@ const mysqlUser = process.env.WHATSAPP_MYSQL_USER || process.env.MYSQL_USER || "
 const mysqlPassword = process.env.WHATSAPP_MYSQL_PASSWORD || process.env.MYSQL_PASSWORD || "";
 const mysqlTablePrefix = process.env.WHATSAPP_MYSQL_TABLE_PREFIX || "wa_";
 const queuePollIntervalMs = Number(process.env.WHATSAPP_QUEUE_POLL_INTERVAL_MS || 15000);
+const reengagementPollIntervalMs = Number(process.env.WHATSAPP_REENGAGEMENT_POLL_INTERVAL_MS || 300000); // 5 min
+const reengagementEnabled = String(process.env.WHATSAPP_REENGAGEMENT_ENABLED || "true").toLowerCase() !== "false";
 const wordpressAssistantUrl = process.env.WORDPRESS_ASSISTANT_URL || "";
 const wordpressAssistantToken = process.env.WORDPRESS_ASSISTANT_TOKEN || "";
 const geminiApiKey = process.env.GEMINI_API_KEY || "";
@@ -70,6 +72,7 @@ const logs = [];
 const messageTracker = [];
 let dbPool = null;
 let queueWorkerHandle = null;
+let reengagementWorkerHandle = null;
 
 const router = express.Router();
 
@@ -325,6 +328,23 @@ async function ensurePersistenceTables() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
   `);
 
+  // ── Tabela de dedup: garante que cada estágio de reengajamento é enviado
+  // no máximo uma vez por telefone+tenant (nunca reenviar o mesmo estágio) ──
+  const reengagementLogTable = getTableName("reengagement_log");
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS \`${reengagementLogTable}\` (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+      client_id VARCHAR(100) NOT NULL,
+      phone VARCHAR(30) NOT NULL,
+      stage_index TINYINT UNSIGNED NOT NULL,
+      message_id VARCHAR(191) DEFAULT NULL,
+      sent_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      PRIMARY KEY (id),
+      UNIQUE KEY uniq_client_phone_stage (client_id, phone, stage_index),
+      KEY idx_phone (phone)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+  `);
+
   // ── Tabelas do sistema multi-tenant e IA ────────────────────────────────
   const tenantsTable = getTableName("tenants");
   const agentsTable = getTableName("agents");
@@ -562,6 +582,10 @@ async function ensurePersistenceTables() {
     whatsapp_access_token: "VARCHAR(512) DEFAULT NULL",
     whatsapp_app_secret: "VARCHAR(255) DEFAULT NULL",
     whatsapp_business_account_id: "VARCHAR(100) DEFAULT NULL",
+  });
+  // ── Migração: estágios de reengajamento por inatividade (JSON, nível tenant) ──
+  await ensureColumns(pool, tenantsTable, {
+    reengagement_stages_json: "LONGTEXT DEFAULT NULL",
   });
   // ── Migração: job de fila sabe de qual loja é, sem depender só do telefone ──
   await ensureColumns(pool, queueTable, {
@@ -990,6 +1014,18 @@ function startQueueWorker() {
       addLog("queue_worker_error", "Falha no worker automatico da fila.", error.message);
     });
   }, Math.max(5000, queuePollIntervalMs));
+}
+
+function startReengagementWorker() {
+  if (reengagementWorkerHandle || !isMySqlQueueEnabled() || !reengagementEnabled) {
+    return;
+  }
+
+  reengagementWorkerHandle = setInterval(() => {
+    runReengagementSweep().catch((error) => {
+      addLog("reengagement_worker_error", "Falha no worker automatico de reengajamento.", error.message);
+    });
+  }, Math.max(60000, reengagementPollIntervalMs));
 }
 
 function validateConfig() {
@@ -1847,25 +1883,191 @@ async function getTenants() {
   return rows;
 }
 
+// ── Reengajamento por inatividade em negociação ────────────────────────
+// Normaliza reengagement_stages_json do tenant em um array ordenado por hora,
+// descartando estágios sem hora ou sem texto (config incompleta = ignorado).
+function parseReengagementStages(tenant) {
+  const stages = safeJsonParse(tenant?.reengagement_stages_json);
+  if (!Array.isArray(stages)) return [];
+  return stages
+    .map((s) => ({
+      hoursAfter: Number(s.hoursAfter ?? s.hours ?? 0),
+      text: String(s.text || "").trim(),
+      mediaUrl: s.mediaUrl ? String(s.mediaUrl).trim() : "",
+      mediaType: s.mediaType === "video" ? "video" : (s.mediaType === "image" ? "image" : ""),
+    }))
+    .filter((s) => s.hoursAfter > 0 && s.text)
+    .sort((a, b) => a.hoursAfter - b.hoursAfter);
+}
+
+// Substitui {{nome}} e {{produto}} pelos dados reais já disponíveis no contexto/lead.
+function interpolateReengagementText(text, { leadName, productName }) {
+  return String(text || "")
+    .replace(/\{\{\s*nome\s*\}\}/gi, leadName || "")
+    .replace(/\{\{\s*produto\s*\}\}/gi, productName || "");
+}
+
+// Checagem precisa de "negociação ativa" — não confiar apenas no LIKE do SQL,
+// pois context_json pode conter "pending_order":null após pedido concluído/cancelado.
+function isNegotiationActive(row) {
+  if (row.awaiting) return true;
+  const context = safeJsonParse(row.context_json) || {};
+  return Boolean(context.selected_product) || Boolean(context.pending_order);
+}
+
+// Busca candidatos "em negociação" de um tenant, com a última mensagem real do
+// cliente e o último estágio já disparado (para saber qual é o PRÓXIMO estágio).
+// Pré-filtro SQL é intencionalmente permissivo — a validação fina roda no JS.
+async function fetchReengagementCandidates(clientId, limit = 50) {
+  const pool = await getDbPool();
+  if (!pool) return [];
+  const convStateTable = getTableName("conversation_state");
+  const conversationsTable = getTableName("conversations");
+  const logTable = getTableName("reengagement_log");
+  const [rows] = await pool.execute(
+    `SELECT cs.phone, cs.client_id, cs.awaiting, cs.context_json,
+        (SELECT MAX(c.created_at) FROM \`${conversationsTable}\` c
+          WHERE c.client_id = cs.client_id AND c.phone = cs.phone AND c.role = 'user') AS last_user_message_at,
+        (SELECT MAX(rl.stage_index) FROM \`${logTable}\` rl
+          WHERE rl.client_id = cs.client_id AND rl.phone = cs.phone) AS last_stage_sent
+      FROM \`${convStateTable}\` cs
+      WHERE cs.client_id = ?
+        AND (cs.awaiting IS NOT NULL
+             OR cs.context_json LIKE '%"selected_product"%'
+             OR cs.context_json LIKE '%"pending_order"%')
+      LIMIT ?`,
+    [clientId, Number(limit)]
+  );
+  return rows;
+}
+
+// Grava o dedup. INSERT IGNORE + UNIQUE KEY é a garantia real contra duplo envio
+// (inclusive se duas passadas do worker se sobrepuserem).
+async function logReengagementStageSent(clientId, phone, stageIndex, messageId) {
+  const pool = await getDbPool();
+  if (!pool) return;
+  await pool.execute(
+    `INSERT IGNORE INTO \`${getTableName("reengagement_log")}\` (client_id, phone, stage_index, message_id, sent_at) VALUES (?, ?, ?, ?, ?)`,
+    [clientId, phone, stageIndex, messageId || null, nowMysql()]
+  );
+}
+
+// Limpa o dedup ao concluir um pedido — evita que uma negociação NOVA (semanas
+// depois, cliente que já comprou antes) herde o índice de estágio da compra
+// anterior e pule estágios ou não dispare nada.
+async function clearReengagementLog(clientId, phone) {
+  const pool = await getDbPool();
+  if (!pool) return;
+  await pool.execute(
+    `DELETE FROM \`${getTableName("reengagement_log")}\` WHERE client_id = ? AND phone = ?`,
+    [clientId, phone]
+  );
+}
+
+async function getLeadNameForPhone(phone) {
+  const pool = await getDbPool();
+  if (!pool) return null;
+  const [rows] = await pool.execute(
+    `SELECT lead_name FROM \`${getTableName("phone_tenant_map")}\` WHERE phone = ?`,
+    [phone]
+  );
+  return rows[0]?.lead_name || null;
+}
+
+// Envia um estágio (texto + mídia opcional) e registra no histórico visível
+// no painel de atendimento, reaproveitando buildOutgoingMediaMarker.
+async function sendReengagementStage(tenant, row, stageIndex, stage) {
+  const clientId = tenant.client_id;
+  const phone = row.phone;
+  const context = safeJsonParse(row.context_json) || {};
+  const productName = context.pending_order?.product_name || context.selected_product?.name || "";
+  const leadName = (await getLeadNameForPhone(phone)) || "";
+  const text = interpolateReengagementText(stage.text, { leadName, productName });
+
+  let messageId = null;
+  if (stage.mediaUrl && stage.mediaType) {
+    const mediaObj = { link: stage.mediaUrl, caption: truncate(text, 1024) };
+    const data = await waContext.run(waCredentialsForTenant(tenant), () => sendWhatsAppRequest({
+      messaging_product: "whatsapp", to: phone, type: stage.mediaType, [stage.mediaType]: mediaObj,
+    }));
+    messageId = data.messages?.[0]?.id || null;
+    await saveConversationMessage(clientId, phone, "assistant", buildOutgoingMediaMarker(stage.mediaType, stage.mediaUrl, truncate(text, 1024)), null);
+  } else {
+    const data = await waContext.run(waCredentialsForTenant(tenant), () => sendWhatsAppRequest({
+      messaging_product: "whatsapp", to: phone, type: "text",
+      text: { body: text, preview_url: false },
+    }));
+    messageId = data.messages?.[0]?.id || null;
+    await saveConversationMessage(clientId, phone, "assistant", text, null);
+  }
+
+  await logReengagementStageSent(clientId, phone, stageIndex, messageId);
+  addLog("reengagement_sent", `Estágio ${stageIndex + 1} enviado para ${phone} (tenant ${clientId}).`, {
+    stageIndex, hoursAfter: stage.hoursAfter, hasMedia: Boolean(stage.mediaUrl),
+  });
+}
+
+// Varredura completa: para cada tenant ativo com estágios configurados, busca
+// candidatos e dispara o PRÓXIMO estágio ainda não enviado, se o tempo de
+// silêncio (baseado na ÚLTIMA MENSAGEM REAL DO CLIENTE) já cumprir a condição.
+async function runReengagementSweep() {
+  if (!reengagementEnabled) return { checked: 0, sent: 0 };
+  const tenants = await getTenants();
+  let checked = 0;
+  let sent = 0;
+
+  for (const tenant of tenants.filter((t) => t.active)) {
+    const stages = parseReengagementStages(tenant);
+    if (!stages.length) continue; // tenant não configurou -> zero comportamento novo
+
+    const candidates = await fetchReengagementCandidates(tenant.client_id, 50);
+    for (const row of candidates) {
+      checked += 1;
+      if (!isNegotiationActive(row)) continue;
+      if (!row.last_user_message_at) continue; // nunca houve mensagem do cliente: não dá pra medir silêncio
+      if (await isPhoneInHumanAttendance(row.phone)) continue; // humano assumiu -> não interferir
+
+      const nextIndex = row.last_stage_sent === null ? 0 : Number(row.last_stage_sent) + 1;
+      if (nextIndex >= stages.length) continue; // já passou por todos os estágios configurados
+
+      const stage = stages[nextIndex];
+      const elapsedHours = (Date.now() - new Date(row.last_user_message_at).getTime()) / 3600000;
+      if (elapsedHours < stage.hoursAfter) continue;
+
+      try {
+        await sendReengagementStage(tenant, row, nextIndex, stage);
+        sent += 1;
+      } catch (error) {
+        addLog("reengagement_error", `Falha ao enviar reengajamento para ${row.phone}.`, error.response?.data || error.message);
+      }
+    }
+  }
+
+  return { checked, sent };
+}
+
 async function upsertTenant({
   clientId, wpUrl, apiKey, active = 1, companyName, companyDescription, siteUrl, catalogUrl, links,
   whatsappPhoneNumberId, whatsappAccessToken, whatsappAppSecret, whatsappBusinessAccountId,
+  reengagementStages,
 }) {
   const pool = await getDbPool();
   if (!pool) throw new Error("DB unavailable");
   const linksJson = links ? JSON.stringify(links) : null;
+  const reengagementStagesJson = Array.isArray(reengagementStages) ? JSON.stringify(reengagementStages) : null;
   await pool.execute(
     `INSERT INTO \`${getTableName("tenants")}\` (client_id, wp_url, api_key, active, company_name, company_description, site_url, catalog_url, links_json,
-       whatsapp_phone_number_id, whatsapp_access_token, whatsapp_app_secret, whatsapp_business_account_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       whatsapp_phone_number_id, whatsapp_access_token, whatsapp_app_secret, whatsapp_business_account_id, reengagement_stages_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON DUPLICATE KEY UPDATE wp_url = VALUES(wp_url), api_key = VALUES(api_key), active = VALUES(active),
        company_name = VALUES(company_name), company_description = VALUES(company_description),
        site_url = VALUES(site_url), catalog_url = VALUES(catalog_url), links_json = VALUES(links_json),
        whatsapp_phone_number_id = VALUES(whatsapp_phone_number_id), whatsapp_access_token = VALUES(whatsapp_access_token),
-       whatsapp_app_secret = VALUES(whatsapp_app_secret), whatsapp_business_account_id = VALUES(whatsapp_business_account_id)`,
+       whatsapp_app_secret = VALUES(whatsapp_app_secret), whatsapp_business_account_id = VALUES(whatsapp_business_account_id),
+       reengagement_stages_json = VALUES(reengagement_stages_json)`,
     [
       clientId, wpUrl, apiKey, active ? 1 : 0, companyName || null, companyDescription || null, siteUrl || null, catalogUrl || null, linksJson,
-      whatsappPhoneNumberId || null, whatsappAccessToken || null, whatsappAppSecret || null, whatsappBusinessAccountId || null,
+      whatsappPhoneNumberId || null, whatsappAccessToken || null, whatsappAppSecret || null, whatsappBusinessAccountId || null, reengagementStagesJson,
     ]
   );
 }
@@ -2909,6 +3111,7 @@ async function resolveShippingAndCreateOrder(tenant, waPhone, billingPhone, emai
         awaiting: null,
         context: { ...(convState.context || {}), pending_order: null, shipping_selected: quote.cheapest },
       }).catch(() => {});
+      await clearReengagementLog(tenant.client_id, waPhone).catch(() => {});
       return { order_created: orderData, shipping_quote: quote.cheapest };
     }
     return { order_failed: true };
@@ -2919,6 +3122,7 @@ async function resolveShippingAndCreateOrder(tenant, waPhone, billingPhone, emai
   const orderData = await createOrder(tenant, billingPhone, email, name, items).catch(() => null);
   if (orderData?.success) {
     await setConvState(waPhone, tenant.client_id, { awaiting: null, context: { ...(convState.context || {}), pending_order: null } }).catch(() => {});
+    await clearReengagementLog(tenant.client_id, waPhone).catch(() => {});
     return { order_created: orderData, shipping_unavailable: true };
   }
   return { order_failed: true };
@@ -3868,11 +4072,13 @@ router.post("/api/tenants", async (req, res) => {
     const {
       clientId, wpUrl, apiKey, active, companyName, companyDescription, siteUrl, catalogUrl, links,
       whatsappPhoneNumberId, whatsappAccessToken, whatsappAppSecret, whatsappBusinessAccountId,
+      reengagementStages,
     } = req.body || {};
     if (!clientId || !wpUrl || !apiKey) return res.status(400).json({ success: false, error: "clientId, wpUrl e apiKey são obrigatórios." });
     await upsertTenant({
       clientId, wpUrl, apiKey, active, companyName, companyDescription, siteUrl, catalogUrl, links,
       whatsappPhoneNumberId, whatsappAccessToken, whatsappAppSecret, whatsappBusinessAccountId,
+      reengagementStages,
     });
     res.json({ success: true });
   } catch (e) { res.status(500).json({ success: false, error: e.message }); }
@@ -4528,6 +4734,7 @@ app.listen(port, async () => {
     if (isMySqlQueueEnabled()) {
       await ensurePersistenceTables();
       startQueueWorker();
+      startReengagementWorker();
     }
 
     console.log(`Servidor oficial do WhatsApp Cloud API em ${buildLocalUrl("/")}`);
