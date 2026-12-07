@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { verificarEstadoOficial } = require("./official-state-guard.cjs");
 const express = require("express");
 const axios = require("axios");
 const cors = require("cors");
@@ -919,6 +920,20 @@ async function processQueueJobs(limit = 20) {
 
   for (const job of jobs) {
     processed += 1;
+    let jobClientId, jobTenant;
+    try {
+      const leadState = JSON.parse(job.lead_payload_json || "{}");
+      jobClientId = job.client_id || (await getClientIdForPhone(leadState.phone));
+      jobTenant = jobClientId ? await getTenantById(jobClientId) : null;
+      if (!await verificarEstadoOficial({...job, client_id: jobClientId}, jobTenant, {axios})) {
+        await markQueueJobResult(job.id, {status:"cancelled", processedAt:nowMysql(), lastError:"Automação desativada, removida ou alterada"});
+        addLog("queue_cancelled", "Job bloqueado pelo estado atual da automação.", {queueJobId:job.id});
+        continue;
+      }
+    } catch (error) {
+      addLog("queue_state_unavailable", "Verificação indisponível; job preservado sem envio.", {queueJobId:job.id});
+      continue;
+    }
     const attempts = Number(job.attempts || 0) + 1;
     await markQueueJobProcessing(job.id, attempts);
 
@@ -952,8 +967,7 @@ async function processQueueJobs(limit = 20) {
         },
       };
 
-      const jobClientId = job.client_id || (await getClientIdForPhone(leadPayload.phone));
-      const jobTenant = jobClientId ? await getTenantById(jobClientId) : null;
+
       const data = await waContext.run(waCredentialsForTenant(jobTenant), () => sendWhatsAppRequest(payload));
       const messageId = data.messages?.[0]?.id || null;
       const acceptedStatus = data.messages?.[0]?.message_status || "accepted";
@@ -1822,6 +1836,57 @@ async function listMessageTemplates(wabaId) {
   });
 
   return response.data;
+}
+
+
+// ─────────────────────────────────────────────────────────────────────
+// UPLOAD DE MÍDIA PRO HEADER DE TEMPLATE (imagem/vídeo) — fluxo de
+// "Resumable Upload" da Meta: cria uma sessão, envia os bytes, devolve o
+// handle que entra em HEADER.example.header_handle na criação do template
+// (ver /api/templates/create). Usa App Access Token ({app-id}|{app-secret}),
+// não o token do WABA — a Meta exige isso especificamente pra upload de
+// mídia de TEMPLATE (mensagem normal usa outro endpoint, /media, que não
+// serve pra isso). O App ID nunca foi configurado no .env; é descoberto
+// uma vez via /debug_token (informação pública do próprio app, não é
+// segredo) e guardado em memória pra não repetir a chamada toda hora.
+let cachedAppId = null;
+async function resolveAppId(accessToken) {
+  if (cachedAppId) return cachedAppId;
+  const resp = await axios.get(`${baseUrl}/debug_token`, {
+    params: { input_token: accessToken, access_token: accessToken },
+  });
+  cachedAppId = resp.data?.data?.app_id;
+  if (!cachedAppId) throw new Error("Nao foi possivel identificar o App ID da Meta a partir do access token.");
+  return cachedAppId;
+}
+
+async function uploadTemplateHeaderMedia({ mediaUrl, accessToken, appSecret }) {
+  const fileResp = await axios.get(mediaUrl, { responseType: "arraybuffer", headers: { "User-Agent": "PulseInovetimeBot/1.0 (+https://digital.inovetime.com.br)" } });
+  const fileBuffer = Buffer.from(fileResp.data);
+  const contentType = fileResp.headers["content-type"] || "application/octet-stream";
+
+  const appId = await resolveAppId(accessToken);
+  const appToken = `${appId}|${appSecret}`;
+
+  const sessionResp = await axios.post(`${baseUrl}/${appId}/uploads`, null, {
+    params: { file_length: fileBuffer.length, file_type: contentType },
+    headers: { Authorization: `OAuth ${appToken}` },
+  });
+  const sessionId = sessionResp.data?.id;
+  if (!sessionId) throw new Error("Meta nao retornou o ID da sessao de upload.");
+
+  const uploadResp = await axios.post(`${baseUrl}/${sessionId}`, fileBuffer, {
+    headers: {
+      Authorization: `OAuth ${appToken}`,
+      "Content-Type": contentType,
+      file_offset: "0",
+    },
+    maxBodyLength: Infinity,
+    maxContentLength: Infinity,
+  });
+  const handle = uploadResp.data?.h;
+  if (!handle) throw new Error("Meta nao retornou o handle do arquivo enviado.");
+  return handle;
 }
 
 // =====================================================================
@@ -3964,6 +4029,36 @@ router.post("/api/templates/sync", async (req, res) => {
     return res.json({ success: true, templates });
   } catch (error) {
     addLog("error", "Falha ao sincronizar templates (Pulse AI).", error.response?.data || error.message);
+    return res.status(error.response?.status || 500).json({
+      success: false,
+      error: error.response?.data || error.message,
+    });
+  }
+});
+
+// Recebe a URL de uma imagem ou vídeo já hospedada (ex: mídia da própria
+// loja WordPress) e devolve o `handle` pronto pra usar como
+// HEADER.example.header_handle na criação de um template com cabeçalho de
+// imagem/vídeo — usado pelo Pulse AI quando o dono ou a IA anexam mídia
+// específica a um template (não é usado pelos templates padrão, que
+// continuam com cabeçalho de texto).
+router.post("/api/templates/media/handle", async (req, res) => {
+  try {
+    validateConfig();
+    const { tenantId, mediaUrl } = req.body || {};
+    if (!mediaUrl) {
+      return res.status(400).json({ success: false, error: "`mediaUrl` e obrigatorio." });
+    }
+    const tenant = tenantId ? await getTenantById(tenantId) : null;
+    const creds = waCredentialsForTenant(tenant);
+    if (!creds.appSecret) {
+      return res.status(400).json({ success: false, error: "App Secret nao configurado para este tenant/instalacao (WHATSAPP_APP_SECRET)." });
+    }
+    const handle = await uploadTemplateHeaderMedia({ mediaUrl, accessToken: creds.accessToken, appSecret: creds.appSecret });
+    addLog("template_media_upload", "Midia de header enviada pra Meta.", { mediaUrl });
+    return res.json({ success: true, handle });
+  } catch (error) {
+    addLog("error", "Falha ao enviar midia de header de template.", error.response?.data || error.message);
     return res.status(error.response?.status || 500).json({
       success: false,
       error: error.response?.data || error.message,
